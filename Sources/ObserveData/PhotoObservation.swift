@@ -31,9 +31,19 @@ public final class PhotoObservation: GridNavigable, Identifiable {
     @Attribute(.externalStorage)
     public var photoData: Data?
 
-    // Thumbnail data (small, optimized for grid views)
+    /// Legacy thumbnail storage — read-only for new code.
+    ///
+    /// Thumbnails now live in `thumbnail` (`ObservationThumbnail`). This column is
+    /// kept so older app versions and unmigrated rows still work; the app's
+    /// migration moves any data found here into `thumbnail` and sets this to nil,
+    /// which is what keeps observation rows small. Write thumbnails with
+    /// `setThumbnail(_:)`, read them with `thumbnailBytes`.
     @Attribute(.externalStorage)
     public var thumbnailData: Data?
+
+    /// The grid thumbnail, stored in its own table. Deleted with the observation.
+    @Relationship(deleteRule: .cascade, inverse: \ObservationThumbnail.observation)
+    public var thumbnail: ObservationThumbnail?
 
     public init(
         id: UUID? = nil,
@@ -52,12 +62,60 @@ public final class PhotoObservation: GridNavigable, Identifiable {
         self.name = name
         self.species = species
         self.photoData = photoData
-        self.thumbnailData = thumbnailData
+        self.thumbnailData = nil
+        if let thumbnailData, !thumbnailData.isEmpty {
+            self.thumbnail = ObservationThumbnail(observationID: self.id, data: thumbnailData)
+        }
         self.latitude = location?.latitude
         self.longitude = location?.longitude
         self.elevation = elevation
         self.timezoneOffsetSeconds = timezoneOffsetSeconds
         self.locationName = locationName
+    }
+
+    /// The thumbnail bytes: from `thumbnail`, or from the legacy column for rows
+    /// not migrated yet. Reading it loads the data; prefer a background context
+    /// for many observations.
+    public var thumbnailBytes: Data? {
+        if let data = thumbnail?.data, !data.isEmpty { return data }
+        if let data = thumbnailData, !data.isEmpty { return data }
+        return nil
+    }
+
+    /// True when this row still carries a thumbnail in the legacy column.
+    public var hasLegacyThumbnail: Bool {
+        thumbnailData != nil
+    }
+
+    /// Stores `data` as this observation's thumbnail and clears the legacy column.
+    ///
+    /// Reuses the existing `ObservationThumbnail` when there is one, so a crop or
+    /// rotate doesn't create a second record to sync. `nil` or empty data removes
+    /// the thumbnail's bytes.
+    public func setThumbnail(_ data: Data?) {
+        let bytes = (data?.isEmpty == false) ? data : nil
+        if let thumbnail {
+            thumbnail.data = bytes
+            if thumbnail.observationID != id { thumbnail.observationID = id }
+        } else if let bytes {
+            thumbnail = ObservationThumbnail(observationID: id, data: bytes)
+        }
+        if thumbnailData != nil { thumbnailData = nil }
+    }
+
+    /// Moves a legacy thumbnail into `thumbnail` and clears the legacy column.
+    ///
+    /// When a `thumbnail` already exists (e.g. created by another device's
+    /// migration and synced here), it wins and the legacy bytes are dropped.
+    /// Returns true when the row changed.
+    @discardableResult
+    public func migrateLegacyThumbnail() -> Bool {
+        guard let legacy = thumbnailData else { return false }
+        if thumbnail == nil, !legacy.isEmpty {
+            thumbnail = ObservationThumbnail(observationID: id, data: legacy)
+        }
+        thumbnailData = nil
+        return true
     }
 
     /// TimeZone reconstructed from the stored offset, or nil when unknown
